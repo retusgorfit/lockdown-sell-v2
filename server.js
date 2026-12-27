@@ -24,7 +24,7 @@ let urlDatabase = {
 };
 
 // Detail sukses untuk membedakan direct/proxy
-let successDetails = new Map(); // Map<url, {method: 'direct'|'proxy', timestamp, responseSize}>
+let successDetails = new Map(); // Map<url, {method, timestamp, responseSize, ...}>
 
 // Response details untuk domain utama (TANPA CACHE)
 let domainResponseDetails = new Map(); // Map<domain, {status, method, responsePreview, timestamp}>
@@ -91,6 +91,65 @@ function isCaptcha(body) {
   );
 }
 
+// 🆕 FUNGSI BARU: Validator semantik
+// Logika: SUCCESS = minimal 1 item di results punya ok:true
+//         FAILED  = semua item di results ok:false (atau results kosong/tidak ada)
+function isSemanticSuccess(body) {
+  if (!body || typeof body !== 'string') return false;
+  
+  let data;
+  try {
+    let clean = body.trim();
+    if (clean.charCodeAt(0) === 0xFEFF) clean = clean.slice(1);
+    data = JSON.parse(clean);
+  } catch {
+    return false;
+  }
+  
+  if (!data || typeof data !== 'object') return false;
+  
+  // ── WAJIB ada field "results" ──
+  if (!data.results || typeof data.results !== 'object') {
+    return false;
+  }
+  
+  const items = Object.values(data.results);
+  
+  // results kosong → tidak ada bukti sukses → gagal
+  if (items.length === 0) return false;
+  
+  // ── MINIMAL 1 item harus ok:true ──
+  return items.some(item => 
+    item && typeof item === 'object' && item.ok === true
+  );
+}
+
+// 🆕 FUNGSI BANTU: Hitung statistik results untuk logging/details
+function getResultsStats(body) {
+  try {
+    let clean = body.trim();
+    if (clean.charCodeAt(0) === 0xFEFF) clean = clean.slice(1);
+    const data = JSON.parse(clean);
+    
+    if (!data.results || typeof data.results !== 'object') {
+      return null;
+    }
+    
+    const items = Object.values(data.results);
+    const okCount = items.filter(i => i && typeof i === 'object' && i.ok === true).length;
+    const failCount = items.length - okCount;
+    
+    return {
+      total: items.length,
+      okCount,
+      failCount,
+      partial: failCount > 0 && okCount > 0
+    };
+  } catch {
+    return null;
+  }
+}
+
 // PERBAIKAN 3: Bersihkan response sebelum diproses
 const fetchText = async (url) => {
   try {
@@ -136,7 +195,6 @@ async function checkDomain(url) {
   const domain = extractDomain(url);
   if (!domain) return null;
   
-  // 🟢 TANPA CACHE - SELALU REQUEST REALTIME
   console.log(`🌐 Checking domain: ${domain}`);
   
   let domainStatus = {
@@ -230,22 +288,36 @@ async function checkUrl(url) {
   console.log(`🔄 Mencoba DIRECT: ${url.substring(0, 80)}...`);
   const direct = await fetchText(url);
   
-  const directIsValid = direct.ok && isJson(direct.text) && !isCaptcha(direct.text);
+  // 🆕 Validasi lengkap termasuk semantic check
+  const directIsValid = direct.ok 
+                        && isJson(direct.text) 
+                        && !isCaptcha(direct.text) 
+                        && isSemanticSuccess(direct.text);
+  
+  const directStats = direct.text ? getResultsStats(direct.text) : null;
   
   result.direct = {
     ok: directIsValid,
     status: direct.status,
     error: direct.error,
+    httpOk: direct.ok,
+    isJson: direct.text ? isJson(direct.text) : false,
+    isCaptcha: direct.text ? isCaptcha(direct.text) : false,
+    semanticOk: direct.text ? isSemanticSuccess(direct.text) : false,
+    resultsStats: directStats,
     responsePreview: direct.text ? direct.text.substring(0, 100) : null
   };
 
   if (directIsValid) {
-    console.log(`✅ DIRECT SUKSES: ${url.substring(0, 80)}...`);
+    const partial = directStats?.partial || false;
+    console.log(`✅ DIRECT SUKSES${partial ? ' (PARTIAL)' : ''}: ${url.substring(0, 80)}...`);
     result.finalStatus = 'success';
     result.method = 'direct';
     addToDatabase(url, 'success', 'direct', {
       responseSize: direct.text.length,
-      directStatus: direct.status
+      directStatus: direct.status,
+      resultsStats: directStats,
+      partial
     });
     return result;
   }
@@ -255,23 +327,37 @@ async function checkUrl(url) {
   console.log(`🔄 Mencoba PROXY: ${proxyUrl.substring(0, 80)}...`);
   
   const proxied = await fetchText(proxyUrl);
-  const proxyIsValid = proxied.ok && isJson(proxied.text) && !isCaptcha(proxied.text);
+  // 🆕 Validasi lengkap termasuk semantic check
+  const proxyIsValid = proxied.ok 
+                       && isJson(proxied.text) 
+                       && !isCaptcha(proxied.text) 
+                       && isSemanticSuccess(proxied.text);
+  
+  const proxyStats = proxied.text ? getResultsStats(proxied.text) : null;
 
   result.proxy = {
     ok: proxyIsValid,
     status: proxied.status,
     error: proxied.error,
+    httpOk: proxied.ok,
+    isJson: proxied.text ? isJson(proxied.text) : false,
+    isCaptcha: proxied.text ? isCaptcha(proxied.text) : false,
+    semanticOk: proxied.text ? isSemanticSuccess(proxied.text) : false,
+    resultsStats: proxyStats,
     responsePreview: proxied.text ? proxied.text.substring(0, 100) : null
   };
 
   if (proxyIsValid) {
-    console.log(`✅ PROXY SUKSES: ${url.substring(0, 80)}...`);
+    const partial = proxyStats?.partial || false;
+    console.log(`✅ PROXY SUKSES${partial ? ' (PARTIAL)' : ''}: ${url.substring(0, 80)}...`);
     result.finalStatus = 'success';
     result.method = 'proxy';
     addToDatabase(url, 'success', 'proxy', {
       responseSize: proxied.text.length,
       directStatus: direct.status,
-      proxyStatus: proxied.status
+      proxyStatus: proxied.status,
+      resultsStats: proxyStats,
+      partial
     });
     return result;
   }
@@ -284,7 +370,9 @@ async function checkUrl(url) {
     directStatus: direct.status,
     proxyStatus: proxied.status,
     directPreview: direct.text?.substring(0, 200),
-    proxyPreview: proxied.text?.substring(0, 200)
+    proxyPreview: proxied.text?.substring(0, 200),
+    directStats,
+    proxyStats
   });
   
   return result;
@@ -487,10 +575,12 @@ app.use(express.static('public'));
 app.get("/api/stats", (req, res) => {
   let directCount = 0;
   let proxyCount = 0;
+  let partialCount = 0;
   
   for (const [_, details] of successDetails) {
     if (details.method === 'direct') directCount++;
     else if (details.method === 'proxy') proxyCount++;
+    if (details.partial) partialCount++;
   }
   
   res.json({
@@ -501,7 +591,8 @@ app.get("/api/stats", (req, res) => {
       pending: urlDatabase.pending.size,
       total: urlDatabase.all.length,
       direct: directCount,
-      proxy: proxyCount
+      proxy: proxyCount,
+      partial: partialCount
     }
   });
 });
@@ -545,6 +636,16 @@ app.get("/api/urls/:category", (req, res) => {
         }
       }
       break;
+    case 'partial':
+      // 🆕 Kategori baru: success tapi partial (ada item gagal)
+      urls = [];
+      for (const url of urlDatabase.success) {
+        const details = successDetails.get(url);
+        if (details && details.partial === true) {
+          urls.push(url);
+        }
+      }
+      break;
     case 'failed':
       urls = Array.from(urlDatabase.failed);
       break;
@@ -555,7 +656,7 @@ app.get("/api/urls/:category", (req, res) => {
       urls = urlDatabase.all;
       break;
     default:
-      return res.status(400).json({ error: 'Invalid category' });
+      return res.status(400).json({ error: 'Invalid category. Use: success, direct, proxy, partial, failed, pending, all' });
   }
   
   if (format === 'txt') {
@@ -603,6 +704,7 @@ app.get("/api/url/:url", (req, res) => {
     exists: urlDatabase.all.includes(url),
     status: isSuccess ? 'success' : (isFailed ? 'failed' : (isPending ? 'pending' : 'unknown')),
     method: details ? details.method : null,
+    partial: details ? details.partial : false,
     details: details || null,
     domainResponse: domainResponse || null
   });
@@ -713,6 +815,27 @@ app.get("/api/debug-proxy", async (req, res) => {
   }
   
   res.json(results);
+});
+
+// 🆕 Endpoint debug: test semantic check pada body JSON
+app.get("/api/test-semantic", (req, res) => {
+  const sample = req.query.body;
+  if (!sample) return res.json({ error: "Use ?body=JSON_STRING" });
+  
+  let parsed = null;
+  try {
+    parsed = JSON.parse(sample);
+  } catch (e) {
+    return res.json({ error: "Invalid JSON", message: e.message });
+  }
+  
+  res.json({
+    isJson: isJson(sample),
+    isCaptcha: isCaptcha(sample),
+    isSemanticSuccess: isSemanticSuccess(sample),
+    resultsStats: getResultsStats(sample),
+    parsed
+  });
 });
 
 app.get("/", (req, res) => {
